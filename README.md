@@ -14,7 +14,11 @@ duplicate line items, and unresolved/unverifiable codes.
 
 ---
 
-## How it works
+# How it works
+#Workflow Diagram<img width="1536" height="1024" alt="ChatGPT Image Jun 29, 2026, 02_55_34 AM" src="https://github.com/user-attachments/assets/5c2f2326-c899-4629-9415-b49ab472990a" />
+#AWS Architecture Diagram<img width="1260" height="893" alt="diagram-export-6-29-2026-2_51_43-AM" src="https://github.com/user-attachments/assets/bf7b35eb-2492-43e9-b6b2-317f8da3a1b5" />
+
+
 ```
                  ┌─────────────────────────┐
   Upload (API)   │                         │
