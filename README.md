@@ -15,7 +15,6 @@ duplicate line items, and unresolved/unverifiable codes.
 ---
 
 ## How it works
-
 ```
                  ┌─────────────────────────┐
   Upload (API)   │                         │
@@ -81,7 +80,6 @@ medical-bill-audit-agent/
 │   ├── utils/               # llm.py (Mantle client), s3.py, dynamo.py
 │   ├── upload/               # Node: POST /upload (manual upload path)
 │   ├── audits_api/            # Node: GET /audits, GET /audits/{auditId}
-│   └── health/                 # Node: GET /health
 ```
 
 ---
@@ -176,7 +174,6 @@ curl "https://<ApiEndpoint>/audits?filename=itemized_bill.pdf"
 | `POST` | `/audit-claim` | Manually invoke the orchestrator: `{"claimId": str, "s3Key": str}` |
 | `GET` | `/audits` | List audits. Optional query params: `claimId`, `s3Key`, `filename`, `limit`, `nextToken` |
 | `GET` | `/audits/{auditId}` | Fetch a single audit record |
-| `GET` | `/health` | Health check |
 
 **Audit record shape** (DynamoDB `AuditTable` item):
 ```json

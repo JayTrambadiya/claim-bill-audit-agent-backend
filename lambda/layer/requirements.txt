@@ -1,0 +1,8 @@
+langgraph
+langchain-core
+langchain_openai
+pdfplumber
+requests
+opentelemetry-api
+opentelemetry-instrumentation
+aws-opentelemetry-distro

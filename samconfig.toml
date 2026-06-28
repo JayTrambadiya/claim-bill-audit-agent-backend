@@ -1,0 +1,15 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "claims-audit-agent"
+resolve_s3 = true
+s3_prefix = "claims-audit-agent"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+disable_rollback = true
+image_repositories = []
+parameter_overrides = "UploadPrefix=\"uploads/\" SerifPricingApiBaseUrl=\"https://pricing-api.serifhealth.com/v1\" SerifNeuronApiBaseUrl=\"https://api.serifhealth.com/v1/neuron\" SerifProviderDirectoryBaseUrl=\"https://api.serifhealth.com/v1/provider-directory\""
+
+
+[default.global.parameters]
+region = "ap-south-1"

@@ -1,0 +1,372 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Healthcare Claims Audit Agent - LangGraph Orchestrator + Audit API + Frontend
+
+Parameters:
+  BedrockMantleApiKey:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /claims-audit-agent/bedrock-mantle-api-key
+    NoEcho: true
+    Description: >
+      SSM Parameter Store name (SecureString) holding the Bedrock Mantle API key.
+      Create it once before deploying:
+      aws ssm put-parameter --name /claims-audit-agent/bedrock-mantle-api-key \
+        --type SecureString --value "<your-mantle-api-key>"
+
+  UploadPrefix:
+    Type: String
+    Default: "uploads/"
+    Description: S3 key prefix that triggers the orchestrator automatically.
+
+  WebSearchApiKey:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /claims-audit-agent/tavily-api-key
+    NoEcho: true
+    Description: >
+      Optional Tavily-compatible web search API key, used by the MRF lookup
+      tool to find a hospital/payer's published price-transparency files.
+      Leave blank to run without web search (codes will show as unresolved).
+
+  SerifApiKey:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: >
+      Optional Serif Health API key, used by the MRF lookup tool to fetch
+      market-benchmark reimbursement rates per billing code. Serif's API
+      access is not self-serve — contact their team for a key
+      (see https://www.serifhealth.com/products/apis). Leave blank to fall
+      back to generic web search for rate resolution.
+
+  SerifPricingApiBaseUrl:
+    Type: String
+    Default: "https://pricing-api.serifhealth.com/v1"
+    Description: >
+      Base URL for Serif's older, publicly-documented "Payer Reimbursements"
+      (aggregate) API (rates/distributions endpoints). Confirmed real from
+      Serif's public docs/blog examples. Used as a FALLBACK when Neuron
+      (below) is unconfigured or has no exact match for a code.
+
+  SerifNeuronApiBaseUrl:
+    Type: String
+    Default: "https://api.serifhealth.com/v1/neuron"
+    Description: >
+      Base URL for Serif's flagship Neuron API — the PRIORITY resolver,
+      which returns exact provider-specific (EIN/NPI) negotiated rates.
+      *** Placeholder — Neuron's real docs are account-gated; confirm the
+      actual path/params once you have access (see mrf_lookup_agent.py).
+
+  SerifProviderDirectoryBaseUrl:
+    Type: String
+    Default: "https://api.serifhealth.com/v1/provider-directory"
+    Description: >
+      Base URL for Serif's Provider Directory API (NPI/EIN crosswalk).
+      *** Placeholder — Serif's real docs for this endpoint are account-gated;
+      confirm the actual path once you have access.
+
+Globals:
+  Function:
+    Timeout: 300
+    MemorySize: 1024
+  Api:
+    Cors:
+      AllowMethods: "'GET,POST,OPTIONS'"
+      AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+      AllowOrigin: "'*'"
+
+Resources:
+  # Unified S3 Bucket for all content (incoming bills/EOBs + generated reports)
+  UnifiedBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "claims-audit-bucket-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # Audit Table - one item per processed bill/EOB
+  AuditTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: claims-audit-results
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: auditId
+          AttributeType: S
+        - AttributeName: claimId
+          AttributeType: S
+        - AttributeName: s3Key
+          AttributeType: S
+        - AttributeName: filename
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: auditId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: ClaimIdIndex
+          KeySchema:
+            - AttributeName: claimId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: S3KeyIndex
+          KeySchema:
+            - AttributeName: s3Key
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: FilenameIndex
+          KeySchema:
+            - AttributeName: filename
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # HTTP API Gateway for frontend functions
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowHeaders:
+          - "*"
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        MaxAge: 600
+
+  # Agent Observability Log Group
+  AgentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: agents/claims-audit-logs
+      RetentionInDays: 365
+
+  # Agent Observability Log Stream
+  AgentLogStream:
+    Type: AWS::Logs::LogStream
+    Properties:
+      LogGroupName: !Ref AgentLogGroup
+      LogStreamName: default
+
+  # Dependencies Layer for Orchestrator
+  OrchestratorDepsLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: orchestrator-deps
+      ContentUri: lambda/layer/
+      CompatibleRuntimes:
+        - python3.12
+    Metadata:
+      BuildMethod: python3.12
+
+  # Claims Audit Orchestrator Lambda (LangGraph: pdf->markdown -> classify/extract -> mrf lookup -> compare/report)
+  # Triggered two ways: (1) S3 ObjectCreated on UploadPrefix (automatic), (2) POST /audit-claim (manual/API)
+  ClaimsAuditOrchestratorFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: claims-audit-orch-langgraph
+      CodeUri: lambda/
+      Handler: orchestrator.lambda_handler
+      Runtime: python3.12
+      Timeout: 600
+      Layers:
+        - !Ref OrchestratorDepsLayer
+      Tracing: Active
+      Environment:
+        Variables:
+          CLAIMS_BUCKET: !Sub "claims-audit-bucket-${AWS::AccountId}-${AWS::Region}"
+          AUDIT_TABLE_NAME: !Ref AuditTable
+          BEDROCK_API_KEY: !Ref BedrockMantleApiKey
+          MANTLE_MODEL_ID: "qwen.qwen3-coder-480b-a35b-instruct"
+          WEB_SEARCH_API_KEY: !Ref WebSearchApiKey
+          SERIF_API_KEY: !Ref SerifApiKey
+          SERIF_NEURON_API_BASE_URL: !Ref SerifNeuronApiBaseUrl
+          SERIF_PRICING_API_BASE_URL: !Ref SerifPricingApiBaseUrl
+          SERIF_PROVIDER_DIRECTORY_BASE_URL: !Ref SerifProviderDirectoryBaseUrl
+          AGENT_OBSERVABILITY_ENABLED: "true"
+          LANGSMITH_OTEL_ENABLED: "true"
+          OTEL_PYTHON_DISTRO: "aws_distro"
+          OTEL_PYTHON_CONFIGURATOR: "aws_configurator"
+          OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf"
+          OTEL_TRACES_EXPORTER: "otlp"
+          OTEL_EXPORTER_OTLP_LOGS_HEADERS: "x-aws-log-group=agents/claims-audit-logs,x-aws-log-stream=default,x-aws-metric-namespace=bedrock-agentcore"
+          OTEL_RESOURCE_ATTRIBUTES: "service.name=claims-audit-orchestrator"
+          OTEL_PROPAGATORS: "tracecontext,baggage,xray"
+          OTEL_PYTHON_LOG_CORRELATION: "true"
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            Path: /audit-claim
+            Method: post
+        S3Trigger:
+          Type: S3
+          Properties:
+            Bucket: !Ref UnifiedBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: !Ref UploadPrefix
+
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+              Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:*"
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+                - bedrock:GetInferenceProfile
+              Resource: "*"
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt AuditTable.Arn
+                - !Sub "${AuditTable.Arn}/index/*"
+            - Effect: Allow
+              Action:
+                - logs:CreateLogStream
+                - logs:PutLogEvents
+              Resource: !GetAtt AgentLogGroup.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+                - s3:ListBucket
+              Resource:
+                - !Sub "arn:aws:s3:::claims-audit-bucket-${AWS::AccountId}-${AWS::Region}/*"
+                - !Sub "arn:aws:s3:::claims-audit-bucket-${AWS::AccountId}-${AWS::Region}"
+
+  # Upload Lambda Function (manual upload path -> writes to UploadPrefix, which fires the S3 trigger above)
+  UploadFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/upload/
+      Handler: index.handler
+      Runtime: nodejs20.x
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          S3_BUCKET: !Sub "claims-audit-bucket-${AWS::AccountId}-${AWS::Region}"
+          S3_REGION: !Ref AWS::Region
+          UPLOAD_PREFIX: !Ref UploadPrefix
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Sub "claims-audit-bucket-${AWS::AccountId}-${AWS::Region}"
+      Events:
+        Upload:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /upload
+            Method: POST
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: "es2020"
+        EntryPoints:
+          - index.js
+
+  # Audits Query Function - replaces "reviews": GET /audits and GET /audits/{auditId}
+  AuditsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/audits_api/
+      Handler: index.handler
+      Runtime: nodejs20.x
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          AUDIT_TABLE_NAME: !Ref AuditTable
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref AuditTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource:
+                - !Sub "${AuditTable.Arn}/index/*"
+      Events:
+        ListAudits:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /audits
+            Method: GET
+        GetAudit:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /audits/{auditId}
+            Method: GET
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: "es2020"
+        EntryPoints:
+          - index.mjs
+
+  # Health Check Lambda Function
+  HealthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/health/
+      Handler: index.handler
+      Runtime: nodejs20.x
+      MemorySize: 512
+      Timeout: 30
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /health
+            Method: GET
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: true
+        Target: "es2020"
+        EntryPoints:
+          - index.mjs
+
+Outputs:
+  ClaimsAuditOrchestratorApi:
+    Description: "API Gateway endpoint URL for the manual claims-audit invoke route"
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/audit-claim/"
+  ApiEndpoint:
+    Description: "HTTP API Gateway endpoint URL (upload / audits / health)"
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  UnifiedBucket:
+    Description: "Unified S3 Bucket for itemized bills, EOBs, and generated audit reports"
+    Value: !Sub "claims-audit-bucket-${AWS::AccountId}-${AWS::Region}"
+  AuditTableName:
+    Description: "DynamoDB table storing audit results"
+    Value: !Ref AuditTable
